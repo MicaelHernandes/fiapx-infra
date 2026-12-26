@@ -1,0 +1,166 @@
+name: fiapx
+
+x-rabbitmq-url: &rabbitmq-url amqp://fiapx:fiapx@rabbitmq:5672/
+x-restart: &restart unless-stopped
+
+x-storage-env: &storage-env
+  STORAGE_ENDPOINT: seaweedfs:8333
+  STORAGE_ACCESS_KEY: fiapx
+  STORAGE_SECRET_KEY: fiapx-secret
+  STORAGE_BUCKET: fiapx-frames
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: *restart
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports: ["5432:5432"]
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    restart: *restart
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    hostname: rabbitmq
+    restart: *restart
+    environment:
+      RABBITMQ_DEFAULT_USER: fiapx
+      RABBITMQ_DEFAULT_PASS: fiapx
+    ports: ["15672:15672"]
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+      - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      retries: 12
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    restart: *restart
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json", "-master.volumeSizeLimitMB=1024"]
+    ports: ["8888:8888"]
+    volumes:
+      - seaweedfs-data:/data
+      - ./seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://$$(hostname -i):8333/healthz || exit 1"]
+      interval: 5s
+      retries: 20
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: *restart
+    ports: ["8025:8025"]
+
+  video-service:
+    build: ../fiapx-video-service
+    restart: *restart
+    environment:
+      <<: *storage-env
+      DATABASE_URL: postgres://fiapx_frames:fiapx_frames@postgres:5432/fiapx_frames
+      RABBITMQ_URL: *rabbitmq-url
+      REDIS_ADDR: redis:6379
+      JWT_SECRET: ${VIDEO_SERVICE_JWT_SECRET:-local-dev-video-secret}
+      JWT_ISSUER: fiapx-web
+      MAX_UPLOAD_MB: 2048
+    ports: ["8080:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      seaweedfs: { condition: service_healthy }
+
+  processor-service:
+    build: ../fiapx-processor-service
+    restart: *restart
+    environment:
+      <<: *storage-env
+      RABBITMQ_URL: *rabbitmq-url
+      WORKER_CONCURRENCY: ${PROCESSOR_CONCURRENCY:-2}
+      FRAME_INTERVAL_SECONDS: 1
+    deploy:
+      replicas: ${PROCESSOR_REPLICAS:-2}
+    tmpfs: ["/tmp"]
+    depends_on:
+      rabbitmq: { condition: service_healthy }
+      seaweedfs: { condition: service_healthy }
+
+  notification-service:
+    build: ../fiapx-notification-service
+    restart: *restart
+    environment:
+      DATABASE_URL: postgres://fiapx_notifications:fiapx_notifications@postgres:5432/fiapx_notifications
+      RABBITMQ_URL: *rabbitmq-url
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+      SMTP_FROM: FIAP X <no-reply@fiapx.local>
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  web:
+    build: ../fiapx-web
+    restart: *restart
+    environment:
+      APP_NAME: FIAP X
+      APP_KEY: ${WEB_APP_KEY:-base64:dtz8uve+pKu+O7Fl7N3H3Vdt6x2/yyD9bcWYIHMKov0=}
+      APP_URL: http://localhost:8000
+      DATABASE_URL: postgres://fiapx_web:fiapx_web@postgres:5432/fiapx_web
+      SESSION_DRIVER: database
+      CACHE_STORE: database
+      QUEUE_CONNECTION: sync
+      VIDEO_SERVICE_URL: http://video-service:8080
+      VIDEO_SERVICE_JWT_SECRET: ${VIDEO_SERVICE_JWT_SECRET:-local-dev-video-secret}
+      VIDEO_SERVICE_JWT_ISSUER: fiapx-web
+    ports: ["8000:8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      video-service: { condition: service_started }
+
+  prometheus:
+    image: prom/prometheus:latest
+    restart: *restart
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:latest
+    restart: *restart
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+
+volumes:
+  postgres-data:
+  redis-data:
+  rabbitmq-data:
+  seaweedfs-data:
+  prometheus-data:
+  grafana-data:

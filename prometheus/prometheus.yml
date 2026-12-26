@@ -1,0 +1,24 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: video-service
+    static_configs:
+      - targets: ["video-service:8080"]
+
+  - job_name: processor-service
+    dns_sd_configs:
+      - names: ["processor-service"]
+        type: A
+        port: 8081
+
+  - job_name: notification-service
+    static_configs:
+      - targets: ["notification-service:8082"]
+
+  - job_name: rabbitmq
+    metrics_path: /metrics/detailed
+    params:
+      family: ["queue_coarse_metrics"]
+    static_configs:
+      - targets: ["rabbitmq:15692"]
